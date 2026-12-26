@@ -1,0 +1,99 @@
+* PFC_300W_CCM_Avg_Loop.cir
+* 用途：300W CCM Boost PFC（UCC28180，390V 母线）平均模型的环路 AC 扫频：电流环 + 电压环一次扫完
+* 用法：拖进 LTspice -> Run -> 按文末【看图】加曲线；Ctrl+L 看 fc / PM 和工作点 VCOMP
+* 模型全部写在本文件里，不需要任何外部库
+* 控制器公式取自 TI UCC28180 手册 SLUSBQ5D 第 9.2.2.12 节；功率级参数取自《300W_市电PFC_LLC_完整设计与选型基线.md》
+* 工作点自动求解：改 Vac / Pbus 后，.op 会自己找到对应的 VCOMP、M1、M2
+* 推导、元件取值和模型边界见《PFC与LLC环路设计.md》；工频瞬态见 PFC_300W_Line_Tran.cir
+
+* ===================== 1. 工作点 =====================
+.param Vac=220           ; 交流输入有效值
+.param Pbus=315.8        ; 母线侧功率 = LLC 满载输入
+.param eta=0.94          ; PFC 级效率（与计算脚本一致）
+.param theta=90          ; 电流环所取的工频角度，90 = 峰值处；CCM 下结果与角度无关
+
+* ===================== 2. 功率级 =====================
+.param Vref=5
+.param Rfb1=996k Rfb2=13k ; VSENSE 分压 3 x 332k / 13.0k -> 约 388V
+.param Lb=800u           ; 满载偏置下的电感量
+.param Cbus=660u         ; 2 x 330uF；电解负偏差取 528u
+.param Rs=37.5m          ; 2 x 75mR 并联
+.param fsw=65k
+
+* ===================== 3. 补偿元件（要调的就是这些） =====================
+.param Cicomp=2200p      ; ICOMP 对地，决定电流平均极点 fIAVG
+.param Rvc=47k Cvc=4.7u  ; VCOMP 串联 RC，决定零点
+.param Cvp=0.15u         ; VCOMP 对地，决定极点，压低 2 倍工频纹波
+
+* ===================== 4. UCC28180 内部参数（手册典型值） =====================
+.param K1=7
+.param gmi=0.95m         ; 电流误差放大器跨导，范围 0.75~1.1mS
+.param gmv=56u           ; 电压误差放大器跨导，范围 40~70uS
+* M1 无量纲；M2 单位 V/us；分段拟合只在手册给出的区间内有效
+.func M1(v) {if(v<1,0.068,if(v<2,0.156*v-0.088,if(v<4.5,0.313*v-0.401,1.007)))}
+.func M2(v) {(fsw/65k)*if(v<0.5,0,if(v<4.6,0.1223*(v-0.5)**2,2.056))}
+* 输入等效电阻的倒数：iL = vin * M1*M2*KFQ/(K1*2.5*Rs*Vbus)，KFQ = 1/fsw（以 us 计）
+.param KFQ=1Meg/fsw
+.param Kr=KFQ/(K1*2.5*Rs)
+
+* ===================== 5. 电压环：工频平均模型 =====================
+* 输入功率 = Vac^2*M1*M2*Kr/Vbus；LLC 稳压，所以负载按恒功率处理
+Bpwr  0 vbus I=eta*Vac**2*M1(V(vcomp))*M2(V(vcomp))*Kr/V(vbus)**2
+Bload vbus 0 I=Pbus/V(vbus)
+Cb    vbus 0 {Cbus}
+* 注入源串在母线与分压电阻之间
+Vinjv vsns vbus DC 0 AC 1
+Rf1   vsns fb {Rfb1}
+Rf2   fb 0 {Rfb2}
+Bea   0 vcomp I=gmv*(Vref-V(fb))
+Rea   vcomp 0 1G
+Rvc1  vcomp vcz {Rvc}
+Cvc1  vcz 0 {Cvc}
+Cvp1  vcomp 0 {Cvp}
+
+* ===================== 6. 电流环：给定工频角度处的 CCM 平均模型 =====================
+* 只取 VCOMP 的直流值，防止电压环的 AC 注入串进电流环
+Rdc   vcomp vcdc 1T
+Cdc   vcdc 0 1
+Vin1  vin 0 {sqrt(2)*Vac*sin(theta*pi/180)}
+Lboost vin lx {Lb} Rser=60m
+Vil   lx sw 0
+* 前沿调制：D_off = V(ICOMP)/(M2*Ts)，开关节点平均电压 = D_off*Vbus
+Bsw   sw 0 V=limit(V(icx)/(M2(V(vcdc))*KFQ),0,1)*Vref*(Rfb1+Rfb2)/Rfb2
+* 电流平均放大器：稳态 V(ICOMP) = K1*2.5*Rs*iL/M1，极点 fIAVG = gmi*M1/(2*pi*K1*Cicomp)
+Bica  0 ic I=gmi*(2.5*Rs*I(Vil)-M1(V(vcdc))*V(ic)/K1)
+Cic   ic 0 {Cicomp}
+Vinji icx ic DC 0 AC 1
+Ricx  icx 0 1G
+* 读工作点用：one 的 AC 幅值为 1，乘上直流 VCOMP 后，V(vcop) 的 AC 幅值就等于 VCOMP 直流值
+Vone  one 0 DC 0 AC 1
+Bvcop vcop 0 V=V(one)*V(vcdc)
+
+* ===================== 7. 仿真命令 =====================
+.ac dec 200 0.1 200k
+.nodeset V(vbus)=388 V(vcomp)=2.5 V(vcz)=2.5 V(vcdc)=2.5 V(ic)=2 V(icx)=2 V(vsns)=388 V(fb)=5
+.options gmin=1e-14 meascplxfmt=cartesian
+
+* 参数扫描：一次只启用一行（去掉行首 *）
+.step param Vac list 100 220 264
+* .step param Pbus list 63 158 315.8
+* .step param Cicomp list 1000p 1500p 2200p 2700p
+* .step param Cbus list 528u 660u
+* .step param gmv list 40u 56u 70u
+
+* ===================== 8. 自动测量 =====================
+* V(ic)/V(icx)、V(vbus)/V(vsns) 已含负反馈的负号，所以穿越点的相位读数就是相位裕度
+.meas AC VCOMP_op FIND mag(V(vcop)) AT 1
+.meas AC fc_i  WHEN mag(V(ic)/V(icx))=1 FALL=1
+.meas AC PM_i  FIND ph(V(ic)/V(icx)) WHEN mag(V(ic)/V(icx))=1 FALL=1
+.meas AC fc_v  WHEN mag(V(vbus)/V(vsns))=1 FALL=1
+.meas AC PM_v  FIND ph(V(vbus)/V(vsns)) WHEN mag(V(vbus)/V(vsns))=1 FALL=1
+* 100Hz 处母线纹波到 VCOMP 的增益（决定三次谐波）
+.meas AC Gv100 FIND mag(V(vcomp)/V(vsns)) AT 100
+
+* ===================== 【看图】在波形窗 Add Trace 粘贴 =====================
+* 电流环增益（0dB 处相位 = PM）： V(ic)/V(icx)
+* 电压环增益（0dB 处相位 = PM）： V(vbus)/V(vsns)
+* 误差放大器 VBUS->VCOMP：        V(vcomp)/V(vsns)
+
+.end

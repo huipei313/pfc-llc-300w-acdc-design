@@ -1,0 +1,187 @@
+* LLC_300W_Fault_Startup_Tran.cir
+* 用途：300W 半桥 LLC（390V -> 48V/6.25A）闭环瞬态：软启动（高频往下扫）-> 稳压 -> 输出短路 -> 过流升频 / 停机 / 重启
+* 用法：拖进 LTspice -> Run（约几分钟）-> 按文末【看图】加曲线；Ctrl+L 看 .meas
+* 模型全部写在本文件里，不需要任何外部库
+* 谐振腔、匝比取自 LLC_300W_48V_ZVS_Tran.cir；与它不同的地方：输出电容按选型改为 2 x 470uF + MLCC，
+*   副边按同步整流等效电阻，死区 300ns、Coss 249pF（按选定的半桥管），频率由控制器模型给出
+* 控制器是按 ST L6699 手册文字写的行为模型（RFmin 电流振荡器 / CSS / ISEN 两级 / DELAY），不是厂家模型
+* 补偿元件的来历见《PFC与LLC环路设计.md》
+* 2026-12-25 换成现行定时元件后，本网表跑得很慢（9 分钟没有跑完）；日常用 llc_l6699_sim.c，约 1 秒一个工况
+* 旧参数 470p/10k/9.1k/3.48k/0.82u/6.8k 可以跑通，两者结果一致
+
+* ===================== 1. 工作点与故障 =====================
+.param Vbus=390
+.param Ro=7.68           ; 满载 48V/6.25A
+.param tshort=16m        ; 短路时刻；要只看启动，改成 1（即 1s）
+.param Rshort=20m        ; 短路回路电阻
+.param Tstop=21m
+
+* ===================== 2. 功率级 =====================
+.param Lr=58u Cr=44n Lm=290u n=33/8 Rtank=80m
+.param Coss=249p Cstray=100p Ron=0.1 t_dead=300n
+.param Rsr=14m           ; BSC093N15NS5 热态导通电阻，正反向都按二极管方向导通
+.param Ce=940u ESRe=15m  ; 电解 2 x 470uF，ESR 每只按 30mR 假设
+.param Cc=20u            ; MLCC 4 x 10uF，48V 偏压下按剩一半估算
+
+* ===================== 3. L6699 外围 =====================
+.param CF=220p RFmin=21.5k RFmax=8.66k ; CF 按手册表 6 配 220kHz 启动；STBY 接光耦集电极，约 135kHz 进 burst（本网表没有建 STBY）
+.param RSS=10k CSS=0.47u   ; fstart = (1+RFmin/RSS)/(3*CF*RFmin) = 222kHz；CSS >= 3e-3/RSS
+.param Kis=0.8/4.2       ; ISEN 电压 / 谐振电流：0.8V 对应 4.2A，1.5V 对应 7.9A
+.param Rcssd=120         ; CSS 内部放电电阻（手册典型值）
+.param Cdly=1u Rdly=100k ; DELAY 脚 RC
+
+* ===================== 4. 反馈网络 =====================
+.param Rup=68k Rlo=3.74k Rz=4.7k Cz=47n
+.param C3=2.2n R3=1.5k   ; 并在 Rup 上的超前支路
+.param Rled=14.7k Rbias=1.2k CTR=0.5 Copto=10n*CTR/1.5
+
+* ===================== 5. 振荡器：f = I(RFmin)/(6*CF) =====================
+* 三路电流：RFmin、CSS+RSS、光耦经 RFmax
+Vref4 r4 0 2
+Rfmn  r4 0 {RFmin}
+Rfmx  r4 opc {RFmax}
+Rs1   r4 css {RSS}
+Cs1   css 0 {CSS} IC=0
+Scss  css cssd cssoff 0 SWLOG
+Rcd   cssd 0 {Rcssd}
+Bfreq freq 0 V=-I(Vref4)/(6*CF)/1Meg       ; 单位 MHz
+Bph   0 ph I=V(freq)*1u*1Meg*(1-V(stop))
+Cph   ph 0 1u IC=0.25
+Rph   ph 0 1T
+Bfr   fr 0 V=V(ph)-floor(V(ph))
+Bgh   gh 0 V=if(V(stop)<0.5 & V(fr)>t_dead*V(freq)*1Meg & V(fr)<0.5,10,0)
+Bgl   gl 0 V=if(V(stop)<0.5 & V(fr)>0.5+t_dead*V(freq)*1Meg,10,0)
+
+* ===================== 6. 过流：ISEN 两级 + DELAY =====================
+Bis  isr 0 V=Kis*I(Lr)
+Ris  isr isen 1k
+Cis  isen 0 150p          ; 150ns 滤波（手册建议 100~200ns）
+* 一级 0.8V：CSS 放电 5us，DELAY 充 350uA 持续 50us（用线性下降的计时电容实现）
+Bt1  0 t5  I=if(V(isen)>0.8,if(V(t5)<1,1m,0),if(V(t5)>0,-1n/5u,0))
+Ct1  t5 0 1n IC=0
+Bt2  0 t50 I=if(V(isen)>0.8,if(V(t50)<1,1m,0),if(V(t50)>0,-1n/50u,0))
+Ct2  t50 0 1n IC=0
+* DELAY 到 2V：CSS 一直拉低、350uA 一直开；到 3.5V：停机；降到 0.3V：重启
+Bs1  q1 0 V=if(V(dly)>2 & V(stop)<0.5,1,0)
+Bs2  q2 0 V=if(V(isen)>1.5,1,0)
+Bs3  q3 0 V=if(V(dly)>3.5,1,0)
+Bs4  q4 0 V=if(V(dly)>3.5 | V(o2)>0.5,1,0)
+Bs5  q5 0 V=if(V(dly)<0.3 & V(o2)<0.5,1,0)
+A1   q1 q3 0 0 0 0 olp 0 SRFLOP Td=20n
+A2   q2 q3 0 0 0 0 o2 0 SRFLOP Td=20n
+A3   q4 q5 0 0 0 0 stop 0 SRFLOP Td=20n
+Bdl  0 dly I=if(V(t50)>0.02 | V(olp)>0.5 | V(o2)>0.5,350u,0)
+Cdl  dly 0 {Cdly} IC=0
+Rdl  dly 0 {Rdly}
+Bco  cssoff 0 V=if(V(t5)>0.02 | V(olp)>0.5 | V(stop)>0.5,1,0)
+
+* ===================== 7. 半桥与谐振腔 =====================
+Vin  vbus 0 {Vbus}
+Shi  vbus hb gh 0 SWMOS
+Slo  hb  0 gl 0 SWMOS
+Dhi  hb vbus DBODY
+Dlo  0 hb  DBODY
+Cohi vbus hb {Coss}
+Colo hb  0 {Coss+Cstray}
+Lr   hb a {Lr} Rser={Rtank}
+Lm   a  b {Lm} Rser=1m
+* L6699 的 safe-start 会在头约 50us 内按过零点调整导通时间，消除 Cr 从 0 起步的伏秒不平衡；
+* 这里用等效初值代替：Cr 预充到 Vbus/2，第一个半周只导通一半
+Cr   b  0 {Cr} IC={Vbus/2}
+Es1  s1 0 a b {1/n}
+Es2  0 s2 a b {1/n}
+Vd1  s1 x1 0
+Vd2  s2 x2 0
+D1   x1 vout DSR
+D2   x2 vout DSR
+F1   a b Vd1 {1/n}
+F2   a b Vd2 {-1/n}
+Re   vout ce1 {ESRe}
+Ce1  ce1 0 {Ce} IC=0
+Cc1  vout 0 {Cc} IC=0
+Rload vout 0 {Ro}
+Vsc  sc 0 PULSE(0 1 {tshort} 1u 1u 1 2)
+Ssc  vout 0 sc 0 SWSC
+
+* ===================== 8. TL431 + 光耦 =====================
+* TL431 阴极耐压 36V，不能直接从 48V 供电，这里用 12V 稳压支路给 LED 供电
+Bax  aux 0 V=min(V(vout),12)
+Rl   aux an {Rled}
+* 偏置电阻从 12V 直接接阴极，不经过 Rled：阴极电压摆幅小，启动末段积分饱和轻，过冲小
+Rb   aux k {Rbias}
+Rup1 vout ref {Rup}
+R31  vout z3 {R3}
+C31  z3 ref {C3}
+Rlo1 ref 0 {Rlo}
+Rz1  k z1 {Rz}
+Cz1  z1 ref {Cz} IC=0
+XU1  k ref 0 TL431_AC
+XU2  an k opc 0 PC817_AC params: CTR={CTR} Copto={Copto}
+
+* ===================== 9. 器件行为模型 =====================
+.model SWMOS SW(Ron={Ron} Roff=10Meg Vt=5 Vh=-2)
+.model SWLOG SW(Ron=1m Roff=1G Vt=0.5 Vh=0)
+.model SWSC  SW(Ron={Rshort} Roff=1Meg Vt=0.5 Vh=0)
+.model DBODY D(Is=1e-9 N=1.3 Rs=30m Tt=150n)
+.model DSR   D(Ron={Rsr} Roff=1Meg Vfwd=0.02 Epsilon=0.02)
+.subckt TL431_AC K R A
+Iref R A 2u
+Bx  0 x I=(V(R,A)-2.495)*200m
+Rx  x 0 1k
+Cx  x 0 32n
+Bk  K A I=(0.4m*tanh(V(K,A)/0.5) + 1m*ln(1+exp(limit(V(x)/0.1,-60,60)))*tanh(V(K,A)/0.5))
+.ends TL431_AC
+.subckt PC817_AC A K C E params: CTR=1.5 Copto=10n
+Dled A m DLED817
+Vs   m K 0
+Bc   C E I=CTR*max(I(Vs),0)*tanh(V(C,E)/0.2)
+Cce  C E {Copto}
+Rce  C E 200k
+.model DLED817 D(Is=4.4e-13 N=2)
+.ends PC817_AC
+
+* ===================== 10. 仿真命令 =====================
+.tran 0 {Tstop} 0 25n uic
+.save V(hb) V(b) V(vout) V(freq) V(css) V(dly) V(stop) V(olp) V(o2) V(isen) V(k) V(opc) I(Lr) I(Lm) I(Vd1) I(Vd2) I(Ce1) I(Ssc) I(Vin)
+.options method=gear plotwinsize=0
+
+* 参数扫描：一次只启用一行
+* 看完整打嗝（带短路启动，DELAY 电容缩小以压缩时间）：tshort=1n  Tstop=12m  Cdly=22n  Rdly=47k
+* 看负载阶跃 50% -> 100%：Ro=15.36  Rshort=15.36  tshort=18m  Tstop=26m
+* 换短路相位：tshort 依次取 16m / 16.0026m / 16.0053m / 16.0079m（峰值差别明显）
+* .step param CTR list 0.25 0.5 1
+* .step param Rshort list 20m 200m
+* .step param CSS list 0.22u 0.82u
+
+* ===================== 11. 自动测量 =====================
+* --- 启动（0 ~ 15.9ms） ---
+.meas TRAN f_start   FIND V(freq) AT 1u
+.meas TRAN Ir_start  MAX abs(I(Lr)) FROM 0 TO 15.9m
+.meas TRAN Vcr_start MAX V(b)       FROM 0 TO 15.9m
+.meas TRAN t_90      WHEN V(vout)=43.2 RISE=1
+.meas TRAN Vo_peak   MAX V(vout)    FROM 0 TO 15.9m
+.meas TRAN t_ocp1    WHEN V(isen)=0.8 RISE=1
+.meas TRAN Vdly_st   MAX V(dly)     FROM 0 TO 15.9m
+.meas TRAN Vo_ss     AVG V(vout)    FROM 15.5m TO 15.9m
+.meas TRAN f_ss      AVG V(freq)    FROM 15.5m TO 15.9m
+.meas TRAN Ir_ss     MAX abs(I(Lr)) FROM 15.5m TO 15.9m
+* --- 短路 ---
+.meas TRAN Ir_sc     MAX abs(I(Lr)) FROM {tshort} TO {Tstop}
+.meas TRAN Vcr_sc    MAX V(b)       FROM {tshort} TO {Tstop}
+.meas TRAN Vcr_min   MIN V(b)       FROM {tshort} TO {Tstop}
+.meas TRAN Isec_sc   MAX I(Vd1)     FROM {tshort} TO {Tstop}
+.meas TRAN Icap_sc   MAX abs(I(Ssc))    FROM {tshort} TO {Tstop}
+.meas TRAN f_sc_max  MAX V(freq)    FROM {tshort} TO {Tstop}
+.meas TRAN t_level2  WHEN V(o2)=0.5   RISE=1 TD={tshort}
+.meas TRAN t_stop    WHEN V(stop)=0.5 RISE=1 TD={tshort}
+.meas TRAN t_restart WHEN V(stop)=0.5 FALL=1 TD={tshort}
+.meas TRAN N_stop    PARAM t_stop-{tshort}
+
+* ===================== 【看图】在波形窗 Add Trace 粘贴 =====================
+* 输出与频率（MHz x 100）： V(vout)    V(freq)*100
+* 谐振电流与 ISEN：         I(Lr)      V(isen)*5
+* 保护时序：                V(css)  V(dly)  V(stop)  V(olp)  V(o2)
+* 谐振电容电压：            V(b)
+* 整流管电流：              I(Vd1)  I(Vd2)
+
+.end

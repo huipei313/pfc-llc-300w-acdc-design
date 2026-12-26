@@ -1,0 +1,147 @@
+* LLC_300W_48V_ZVS_Tran.cir
+* 用途：300W 半桥 LLC（390V 母线 -> 48V/6.25A）开环瞬态仿真，看 ZVS / ZCS / 谐振应力 / 输出纹波
+* 用法：拖进 LTspice -> Run -> 按文末【看图】加曲线；Ctrl+L 看 .meas 结果
+* 模型全部写在本文件里，不需要任何外部库
+* 谐振腔、匝比、死区、Coss 取自 pfc_llc_300w_calc.py（2026-12-24）；脚本改了，这里要同步改
+* 开环定频：没有稳压环路，所以 Vo 会随 fsw 变化（低于 fr 偏高、高于 fr 偏低），这是正常现象
+* 详细判据见《LLC_300W_LTspice仿真与ZVS判据说明.md》
+
+* ===================== 1. 规格与工作点 =====================
+.param Vbus=390          ; PFC 母线电压；计算脚本的 LLC 输入范围为 340~420V
+.param Vo=48  Io=6.25    ; 额定输出
+.param Kload=1           ; 负载比例：1 = 满载 300W，0.1 = 轻载 30W
+.param fsw=100k          ; 开关频率
+.param t_dead=350n       ; 死区时间
+
+* ===================== 2. 谐振腔（改这里就改设计） =====================
+.param Lr=58u            ; 谐振电感
+.param Cr=44n            ; 谐振电容 2 x 22nF -> fr = 1/(2*pi*sqrt(Lr*Cr)) = 99.6kHz
+.param Lm=290u           ; 励磁电感 -> k = Lm/Lr = 5
+.param n=33/8            ; 匝比 Np:Ns:Ns = 33:8:8，即 4.125
+.param Rtank=80m         ; 谐振回路总串联电阻（绕组 + ESR，假设值）
+
+* ===================== 3. 器件参数（假设值，选型后按手册改） =====================
+.param Coss=350p         ; 单管等效输出电容，填手册的时间等效值 Co(tr)，不是 25V 或 100V 下的 Coss
+.param Cstray=100p       ; 桥臂中点对地寄生电容（变压器绕组 + 走线 + 散热片）
+.param Ron=0.1           ; 原边 MOS 导通电阻
+.param Co=470u ESRo=10m  ; 输出电容与 ESR
+
+* ===================== 4. 派生量（不用改） =====================
+.param Tsw=1/fsw
+.param tr=10n                         ; 驱动沿
+.param Ro=Vo/(Io*Kload)
+.param fr=1/(2*pi*sqrt(Lr*Cr))
+.param Q=sqrt(Lr/Cr)/(8*n*n*Ro/pi**2) ; 当前负载下的品质因数，满载 0.34
+.param fn=fsw/fr  k=Lm/Lr
+.param M=1/sqrt((1+1/k-1/(k*fn**2))**2+(Q*(fn-1/fn))**2) ; 基波近似增益，只用来给输出电容赋初值
+.param Vo_ic=Vbus/2*M/n-0.4
+.param Tstop=4m                       ; 总时长，留给电路进入稳态
+.param tw=Tstop-201u  te=Tstop-1u     ; 统计窗口：最后约 200us
+
+* ===================== 5. 半桥与驱动 =====================
+* 时序：上管 t_dead ~ Tsw/2 导通，下管 Tsw/2+t_dead ~ Tsw 导通，两段死区都等于 t_dead
+Vin  vbus 0 {Vbus}
+Vgh  gh 0 PULSE(0 10 {t_dead} {tr} {tr} {Tsw/2-t_dead-tr} {Tsw})
+Vgl  gl 0 PULSE(0 10 {Tsw/2+t_dead} {tr} {tr} {Tsw/2-t_dead-tr} {Tsw})
+Shi  vbus hb gh 0 SWMOS
+Slo  hb  slo gl 0 SWMOS
+Dhi  hb vbus DBODY                    ; 上管体二极管
+Dlo  slo hb  DBODY                    ; 下管体二极管
+Cohi vbus hb {Coss}
+Colo hb  slo {Coss}
+Cstr hb  0   {Cstray}
+Vids slo  0  0                        ; 电流探头：I(Vids) = 下管漏极总电流（沟道 + 体二极管 + Coss），流入漏极为正
+
+* ===================== 6. 谐振腔 + 理想变压器原边 =====================
+* 通路：hb -> Lr -> a -> (Lm // 理想变压器原边) -> b -> Cr -> 地
+Lr   hb a {Lr} Rser={Rtank}
+Lm   a  b {Lm} Rser=1m
+Cr   b  0 {Cr} IC={Vbus/2}
+* 理想变压器：副边电压 = V(a,b)/n，原边反射电流 = 副边电流/n；励磁电流单独走 Lm，所以 I(Lr) 和 I(Lm) 能分开看
+
+* ===================== 7A. 副边：中心抽头全波整流（默认） =====================
+* 每只整流管反压约 2*Vo = 96V
+Es1  s1 0 a b {1/n}
+Es2  0 s2 a b {1/n}
+Vd1  s1 x1 0
+Vd2  s2 x2 0
+D1   x1 vout DREC
+D2   x2 vout DREC
+F1   a b Vd1 {1/n}
+F2   a b Vd2 {-1/n}
+
+* ===================== 7B. 副边：全桥整流（备选） =====================
+* 切换方法：7A 的 8 行行首都加 *，再去掉下面 9 行行首的 *；每只整流管反压约 Vo = 48V，但导通压降变为两只
+* Es   s1 sx a b {1/n}
+* Vw   s2 sx 0
+* Vd1  s1 x1 0
+* Vd2  s2 x2 0
+* D1   x1 vout DREC
+* D2   x2 vout DREC
+* D3   0 s1 DREC
+* D4   0 s2 DREC
+* F1   a b Vw {1/n}
+
+* ===================== 8. 输出 =====================
+Resr vout cx {ESRo}
+Cout cx 0 {Co} IC={Vo_ic}
+Rload vout 0 {Ro}
+
+* ===================== 9. 器件行为模型 =====================
+.model SWMOS SW(Ron={Ron} Roff=10Meg Vt=5 Vh=-2)
+* 体二极管：Tt 用来体现反向恢复，掉进容性区时能看到恢复电流尖峰（只看有没有，不看准确幅值）
+.model DBODY D(Is=1e-9 N=1.3 Rs=30m Tt=150n)
+* 副边 150V 肖特基
+.model DREC  D(Is=1e-6 N=1.05 Rs=12m Cjo=300p)
+
+* ===================== 10. 仿真命令 =====================
+.tran 0 {Tstop} 0 10n uic
+.save V(hb) V(gh) V(gl) V(a) V(b) V(vout) V(vbus) I(Lr) I(Lm) I(Vd1) I(Vd2) I(Vin) I(Vids) I(Dhi) I(Dlo)
+* Gear 积分：默认的梯形积分会让体二极管电流出现数值振铃，污染 I(Vids) 读数
+.options method=gear plotwinsize=0
+
+* ----- 扫描选项：一次只启用一行（去掉行首 *，并给原来那行加 *） -----
+* A. 三个频率点，满载：低于 fr / 等于 fr / 高于 fr
+.step param fsw list 80k 100k 130k
+* B. 满载 / 轻载切换，fsw 取第 1 节的值（LTspice 会把 list 从小到大排，第 1 步是轻载）
+* .step param Kload list 1 0.1
+* C. 感性区与容性区对照，满载：100k 正常 ZVS，45k 掉进容性区
+* .step param fsw list 45k 100k
+* D. 死区不够会怎样
+* .step param t_dead list 100n 150n 200n 350n
+* 只跑单点：把上面的 .step 行全部注释掉
+
+* ===================== 11. 自动测量 =====================
+* 注意：.step 时 LTspice 的 .meas 只按最后一步的参数值计算 {表达式}，
+*       所以下面的时间窗不能含 fsw / Tsw，单点测量一律用驱动沿 WHEN ... LAST 触发
+* --- 应力 ---
+.meas TRAN I_r_pk   MAX abs(I(Lr)) FROM {tw} TO {te}
+.meas TRAN I_m_pk   MAX abs(I(Lm)) FROM {tw} TO {te}
+.meas TRAN I_r_rms  RMS I(Lr)      FROM {tw} TO {te}
+.meas TRAN V_cr_pk  MAX V(b)       FROM {tw} TO {te}
+* --- ZVS：死区结束、驱动刚要上升的时刻读 Vds ---
+.meas TRAN Vds_lo_on FIND V(hb)         WHEN V(gl)=0.5 RISE=LAST
+.meas TRAN Vds_hi_on FIND V(vbus)-V(hb) WHEN V(gh)=0.5 RISE=LAST
+* 上管关断瞬间的谐振电流：正 = 感性区（电流滞后），负 = 容性区（电流超前）
+.meas TRAN I_off     FIND I(Lr)         WHEN V(gh)=9.5 FALL=LAST
+.meas TRAN ZVS_ok    PARAM if((Vds_lo_on<20)&(Vds_hi_on<20),1,0)
+* 下管漏极电流峰值：正常时不超过 I_r_pk，远大于它说明有硬开通 / 反向恢复直通尖峰
+.meas TRAN I_ds_pk   MAX I(Vids)        FROM {tw} TO {te}
+* --- ZCS：上管关断瞬间整流管 D1 的电流，接近 0 即已自然过零关断 ---
+.meas TRAN I_d1_off  FIND I(Vd1)        WHEN V(gh)=9.5 FALL=LAST
+* --- 输出 ---
+.meas TRAN Vo_avg    AVG V(vout)        FROM {tw} TO {te}
+.meas TRAN Vo_pp     PP  V(vout)        FROM {tw} TO {te}
+* 与 1ms 前的平均值之差，绝对值应远小于 1V，否则加大 Tstop
+.meas TRAN Vo_prev   AVG V(vout)        FROM {tw-1m} TO {te-1m}
+.meas TRAN Vo_drift  PARAM Vo_avg-Vo_prev
+
+* ===================== 【看图】在波形窗 Add Trace 粘贴 =====================
+* 桥臂中点与驱动：             V(hb)    V(gh)*20    V(gl)*20
+* 谐振 / 励磁电流分离：        I(Lr)    I(Lm)
+* 下管漏极电流（看直通尖峰）： I(Vids)
+* 副边整流管电流（ZCS）：      I(Vd1)   I(Vd2)
+* 谐振电容电压：               V(b)
+* 输出纹波：                   V(vout)
+
+.end

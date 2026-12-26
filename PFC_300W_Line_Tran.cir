@@ -1,0 +1,90 @@
+* PFC_300W_Line_Tran.cir
+* 用途：300W CCM Boost PFC（UCC28180）工频瞬态：输入电流、THD、母线 100Hz 纹波、负载阶跃
+* 用法：拖进 LTspice -> Run -> 按文末【看图】加曲线；Ctrl+L 看 .meas 和 .four 的 THD
+* 模型全部写在本文件里，不需要任何外部库
+* 用平均模型而不是开关级：电压环要几百毫秒才稳定，开关级每次要算几万个开关周期；
+* 平均模型含 CCM/DCM 两种占空比关系，看得到工频畸变，看不到开关纹波、次谐波振荡和 EMI
+* 参数与 PFC_300W_CCM_Avg_Loop.cir 相同，改一处要同步改另一处
+
+* ===================== 1. 工作点 =====================
+.param Vac=220 fline=50
+.param Pbus=315.8        ; 母线侧功率
+.param Pstep=315.8       ; 0.5s 时负载跳到这个功率；等于 Pbus 就是不跳
+* VCOMP 初值，只用来缩短进入稳态的时间；改负载后要按 Loop 网表的 VCOMP_op 修改
+.param VC0=table(Vac,100,3.24,220,2.23,264,2.07)
+
+* ===================== 2. 功率级与补偿 =====================
+.param Rfb1=996k Rfb2=13k
+.param Lb=800u Cbus=660u Rs=37.5m fsw=65k Ts=1/fsw
+.param Cicomp=2200p Rvc=47k Cvc=4.7u Cvp=0.15u
+.param Cfilm=0.47u       ; 整流桥后薄膜电容，过零附近的畸变与它有关
+
+* ===================== 3. UCC28180 内部参数（手册典型值） =====================
+.param K1=7 gmi=0.95m gmv=56u gmedr=280u
+.param tofmin=570n       ; 最小关断时间；假设它包含在斜坡时间内（手册文字没有写明）
+.func M1(v) {if(v<1,0.068,if(v<2,0.156*v-0.088,if(v<4.5,0.313*v-0.401,1.007)))}
+.func M2(v) {1Meg*(fsw/65k)*if(v<0.5,0,if(v<4.6,0.1223*(v-0.5)**2,2.056))}
+
+* ===================== 4. 市电与整流桥 =====================
+Vline l nx SINE(0 {sqrt(2)*Vac} {fline})
+Rline nx n 0.5
+D1 l  vr DBR
+D2 n  vr DBR
+D3 0  l  DBR
+D4 0  n  DBR
+Rref n 0 10Meg
+Cf vr 0 {Cfilm}
+
+* ===================== 5. Boost 平均模型（CCM / DCM 自动切换） =====================
+Bd  d  0 V=limit(1-max(V(ic)/(max(M2(V(vcomp)),1k)*Ts),tofmin/Ts),0.001,0.965)
+* d2 = 二极管导通占空比；CCM 时等于 1-d，DCM 时由电感电流决定
+Bd2 d2 0 V=limit(2*Lb*I(Lboost)/(max(V(vr),1)*V(d)*Ts)-V(d),0,1-V(d))
+Lboost vr lx {Lb} Rser=60m IC=0
+Bsw lx 0 V=if(V(d)+V(d2)<0.999,(1-V(d)-V(d2))*V(vr),0)+V(d2)*(V(vbus)+1.2)
+Bdio 0 vbus I=I(Lboost)*V(d2)/(V(d)+V(d2))
+Cb  vbus 0 {Cbus} IC=388
+Bload vbus 0 I=if(time<0.5,Pbus,Pstep)/max(V(vbus),100)
+
+* ===================== 6. 电流平均放大器与电压误差放大器 =====================
+Bica 0 ic I=limit(gmi*(2.5*Rs*I(Lboost)-M1(V(vcomp))*V(ic)/K1),-50u,50u)
+Cic  ic 0 {Cicomp} IC=0
+Rf1  vbus fb {Rfb1}
+Rf2  fb 0 {Rfb2}
+* VSENSE 低于 4.75V 时 EDR 把跨导提到约 280uS
+Bea  0 vcomp I=gmv*(5-V(fb))+if(V(fb)<4.75,(gmedr-gmv)*(4.75-V(fb)),0)
+Rvc1 vcomp vcz {Rvc}
+Cvc1 vcz 0 {Cvc} IC={VC0}
+Cvp1 vcomp 0 {Cvp} IC={VC0}
+
+* ===================== 7. 器件与仿真命令 =====================
+.model DBR D(Ron=50m Roff=10Meg Vfwd=0.9)
+.tran 0 1 0 2u uic
+.save V(vr) V(vbus) V(vcomp) V(ic) V(d) V(d2) I(Lboost) I(Vline) V(l,nx) V(l) V(nx)
+.options plotwinsize=0 method=gear
+
+* 参数扫描：一次只启用一行
+.step param Vac list 100 220 264
+* 负载骤降 100% -> 10%：先注释掉上面的 .step，再把第 1 节 Pstep 改成 31.6
+
+* ===================== 8. 自动测量（0.4~0.5s，5 个工频周期） =====================
+.four {fline} 40 5 I(Vline)
+.meas TRAN Vbus_avg AVG V(vbus) FROM 0.4 TO 0.5
+.meas TRAN Vbus_pp  PP  V(vbus) FROM 0.4 TO 0.5
+.meas TRAN Iac_rms  RMS I(Vline) FROM 0.4 TO 0.5
+.meas TRAN Iac_pk   MAX I(Vline) FROM 0.4 TO 0.5
+.meas TRAN Pin      AVG -V(l,nx)*I(Vline) FROM 0.4 TO 0.5
+.meas TRAN PF       PARAM Pin/(Iac_rms*Vac)
+.meas TRAN VC_avg   AVG V(vcomp) FROM 0.4 TO 0.5
+.meas TRAN VC_pp    PP  V(vcomp) FROM 0.4 TO 0.5
+* 负载阶跃后的母线极值；OVP 软关断约 107%（415V）、硬关断约 109%（423V），本模型不含 OVP
+.meas TRAN Vbus_max MAX V(vbus) FROM 0.5 TO 1
+.meas TRAN Vbus_min MIN V(vbus) FROM 0.5 TO 1
+
+* ===================== 【看图】在波形窗 Add Trace 粘贴 =====================
+* 输入电压与电流：   V(l,nx)/50    -I(Vline)
+* 电感平均电流：     I(Lboost)
+* 母线纹波：         V(vbus)
+* VCOMP 纹波：       V(vcomp)
+* CCM/DCM 判断：     V(d)+V(d2)（等于 1 为 CCM，小于 1 为 DCM）
+
+.end
